@@ -1,6 +1,6 @@
-# tunnel-fetch
+# bulk-move
 
-Transfer a whole directory of files (currently `.mp4`) between two machines. Two setups, one per directory:
+One-off bulk transfer of a whole directory of files (currently `.mp4`) between two machines. The source is copied, not moved — it stays intact. Two setups, one per directory:
 
 - `public/` — the source is behind NAT/firewall; a Cloudflare quick tunnel exposes it at a public HTTPS URL.
 - `lan/` — both machines are on the same LAN; direct HTTP, no tunnel.
