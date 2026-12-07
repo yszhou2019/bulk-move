@@ -28,9 +28,13 @@ case "$BACKEND" in
     : "${RCLONE_PASS:?RCLONE_PASS is required for the aria2 backend}"
 
     # Derive the credential-free base URL from RCLONE_HTTP_URL unless overridden.
-    BASE="${RCLONE_BASE_URL:-${RCLONE_HTTP_URL#*@}}"
-    if [[ "$BASE" != "$RCLONE_HTTP_URL" && "$BASE" != http* ]]; then
-      BASE="https://$BASE"
+    BASE="${RCLONE_BASE_URL:-}"
+    if [[ -z "$BASE" ]]; then
+      if [[ "$RCLONE_HTTP_URL" == *@* ]]; then
+        BASE="${RCLONE_HTTP_URL%%://*}://${RCLONE_HTTP_URL#*@}"
+      else
+        BASE="$RCLONE_HTTP_URL"
+      fi
     fi
     BASE="${BASE%/}/"
 
