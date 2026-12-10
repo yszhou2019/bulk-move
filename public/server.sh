@@ -10,7 +10,8 @@ PORT="${PORT:-8080}"
 rclone serve http "$SHARE_DIR" \
   --addr "127.0.0.1:$PORT" \
   --user "$RCLONE_USER" \
-  --pass "$RCLONE_PASS" &
+  --pass "$RCLONE_PASS" \
+  --read-only &
 RCLONE_PID=$!
 
 cleanup() {

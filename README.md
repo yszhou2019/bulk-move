@@ -1,15 +1,64 @@
 # bulk-move
 
-One-off bulk transfer of a whole directory of files (currently `.mp4`) between two machines. The source is copied, not moved — it stays intact. Two setups, one per directory:
+Bulk-copy a whole directory from one machine to another. Files are copied, never moved — the source stays intact. The typical case is a large batch of videos (e.g. `.mp4`), but what actually gets transferred is decided by the client's `INCLUDE` / `EXCLUDE`, not hardcoded in the scripts.
 
-- `public/` — the source is behind NAT/firewall; a Cloudflare quick tunnel exposes it at a public HTTPS URL.
-- `lan/` — both machines are on the same LAN; direct HTTP, no tunnel.
+There are two setups; the directory names are the whole difference:
 
-Both use rclone (or aria2 on the client). No Python code is involved.
+- `public/` — the source is behind NAT/firewall, so the two machines cannot reach each other directly.
+- `lan/` — both machines are on the same LAN and can connect directly.
 
-## Server (source machine)
+## First: what's the difference between public and lan
 
-### public/
+| Aspect | `lan/` | `public/` |
+| --- | --- | --- |
+| Network requirement | Same LAN, or the source IP is routable | Source is behind NAT; must go over the public internet |
+| Server dependencies | `rclone` only | `rclone` + `cloudflared` |
+| Client address | `http://192.168.x.x:8080/`, stable | `https://xxx.trycloudflare.com/`, changes on every restart |
+| Server bind | `0.0.0.0:8080` (all interfaces) | `127.0.0.1:8080` (localhost only) |
+| Speed | Full LAN bandwidth, low latency | Via Cloudflare edge; limited by WAN bandwidth and rate limits |
+| Main hassle | Open the port in the firewall | Quick tunnels are rate-limited on creation; update the URL after a restart |
+| Good for | Transfers inside a home/office | Remote sites, both sides behind NAT, one-off transfers |
+
+What they share: the server is `rclone serve http` in both cases, the client is either `rclone` or `aria2`, no Python is involved, and neither side needs heavy server software installed.
+
+## How it works
+
+```
+Source machine                                          Destination machine
+
+rclone serve http  ──── HTTP Range / 206 ────>      rclone copy :http:    (rclone backend)
+listening on 127.0.0.1 or 0.0.0.0:8080               aria2c -c -i          (aria2 backend)
+auto-generated HTML directory listing
+        │
+        └─ public/ only: cloudflared tunnel --url
+             └─> https://xxx.trycloudflare.com ───────────┘
+```
+
+1. **The server turns a directory into an HTTP file server.** `rclone serve http <dir>` starts a Basic-Auth-protected HTTP server, generates an HTML directory listing automatically (the kind you see in a browser), and supports `Range` requests / `206 Partial Content` — the basis for resuming. Both servers pass `--read-only`, so the client cannot modify the source.
+2. **Addressing is the only real difference.**
+   - `lan/`: bind `0.0.0.0:8080`, client connects to the source machine's LAN IP. The address is stable.
+   - `public/`: bind only `127.0.0.1:8080` (never exposed directly), then `cloudflared` maps that local port to a random `*.trycloudflare.com` HTTPS URL. Restarting the tunnel gives a new domain.
+3. **The client pulls the files.** rclone's `http` backend parses the directory listing and walks it recursively — effectively a built-in crawler. The aria2 route first generates a URL list with `rclone lsf`, then hands it to `aria2c -c`.
+
+### Choosing the client backend: rclone or aria2
+
+This choice is shared by both setups and is unrelated to lan vs public:
+
+| | `rclone copy` (default) | `aria2c -c` |
+| --- | --- | --- |
+| Completed files | Skipped by size + modtime | Skipped |
+| Interrupted file | **Restarts from scratch** (`.partial` is deleted on interrupt) | **Resumes** via HTTP Range |
+| Per-file parallelism | `--multi-thread-streams` | `-x` / `-s` |
+| Filtering | Native `--include` / `--exclude` | bash glob matching inside the script |
+| Extra dependency | None | Requires `aria2`, plus `RCLONE_USER` / `RCLONE_PASS` |
+
+Use the default rclone backend for simplicity, small files, or a stable network. Use `CLIENT=aria2` when files are large, the network is flaky, or the tunnel may be restarted mid-transfer — it keeps partial progress.
+
+## Usage
+
+### Server (source machine)
+
+#### public/
 
 ```bash
 export RCLONE_USER=<username>
@@ -19,9 +68,9 @@ export RCLONE_PASS=<password>
 ./public/server.sh
 ```
 
-`server.sh` starts `rclone serve http` in the background and `cloudflared tunnel --url` in the foreground; Ctrl-C stops both. It prints a random `*.trycloudflare.com` URL — re-run to get a new one. Quick tunnels are rate-limited on creation.
+`server.sh` starts `rclone serve http` in the background and `cloudflared tunnel --url` in the foreground; Ctrl-C stops both. It prints a random `*.trycloudflare.com` URL — re-run to get a new one. The printed URL has no credentials, so the client URL must be assembled as `https://USER:PASS@domain/`. Quick tunnels are rate-limited on creation.
 
-### lan/
+#### lan/
 
 ```bash
 export RCLONE_USER=<username>
@@ -33,14 +82,12 @@ export RCLONE_PASS=<password>
 
 No tunnel and no cloudflared. It binds all interfaces; open the port in the firewall and find this machine's LAN IP with `hostname -I` (Linux) or `ipconfig` (Windows).
 
-Both servers serve an auto-generated HTML directory listing with HTTP Range/206 support.
-
-## Client (destination machine)
+### Client (destination machine)
 
 Use the `client.sh` from the matching directory (the two are identical):
 
 ```bash
-# public: URL printed by cloudflared
+# public: URL printed by cloudflared, with credentials added
 export RCLONE_HTTP_URL="https://USER:PASS@xxx.trycloudflare.com/"
 
 # lan: LAN IP of the source machine instead
@@ -56,7 +103,7 @@ Both backends recursively read the same directory listing. Shared knobs:
 
 | Variable | Meaning |
 | --- | --- |
-| `INCLUDE` / `EXCLUDE` | glob filters applied while scanning |
+| `INCLUDE` / `EXCLUDE` | glob filters applied while scanning (bash glob for the aria2 backend) |
 | `TRANSFERS` | parallel files (default 8) |
 | `STREAMS` | parallel streams per file (default 4) |
 | `RETRIES` | retry count (default 10) |
@@ -71,5 +118,6 @@ After switching a public tunnel, update `RCLONE_HTTP_URL` and re-run. The LAN ad
 
 - The tunnel URL is a temporary access credential — keep it out of commits and logs.
 - Server needs `rclone` + `cloudflared` for `public/`, only `rclone` for `lan/`; client needs `rclone`, plus `aria2` only for `CLIENT=aria2`.
+- Pass credentials via environment variables, never in scripts or committed files.
 
 中文版：[README.zh.md](README.zh.md)
